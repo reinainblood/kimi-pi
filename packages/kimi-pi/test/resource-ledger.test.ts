@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxThinking, fauxToolCall, getSystemMessageText } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it } from "vitest";
 import { createHarness, getAssistantTexts, type Harness } from "../../coding-agent/test/suite/harness.ts";
 import { createKimiResourceLedger, planArtifactWrite } from "../src/resource-ledger.ts";
@@ -81,7 +81,7 @@ describe("Kimi resource ledger", () => {
 		expect(recoveryMessages).toHaveLength(1);
 		const recoveryMessage = recoveryMessages[0];
 		if (!recoveryMessage || recoveryMessage.role !== "custom") throw new Error("Missing recovery message");
-		expect(recoveryMessage.content).toContain("same session and reasoning content are preserved");
+		expect(recoveryMessage.content).toContain("Continue in the same session using the available history");
 		const ledgerPath = join(harness.tempDir, ".kimi-test", "resource-ledger.json");
 		const ledger = JSON.parse(readFileSync(ledgerPath, "utf8"));
 		expect(ledger.lengthRecoveries).toBe(1);
@@ -183,12 +183,14 @@ describe("Kimi resource ledger", () => {
 		let providerSystemPrompt = "";
 		const harness = await createHarness({
 			extensionFactories: [createKimiResourceLedger()],
-			systemPrompt: "Base prompt",
 		});
 		harnesses.push(harness);
 		harness.setResponses([
 			(context) => {
-				providerSystemPrompt = context.systemPrompt ?? "";
+				providerSystemPrompt = context.messages
+					.filter((message) => message.role === "system")
+					.map(getSystemMessageText)
+					.join("\n\n");
 				return fauxAssistantMessage("done");
 			},
 		]);
@@ -197,5 +199,70 @@ describe("Kimi resource ledger", () => {
 		await harness.session.agent.waitForIdle();
 
 		expect(providerSystemPrompt.match(/## Kimi resource-accounting protocol/g)).toHaveLength(1);
+	});
+
+	it.each(["stop", "length"] as const)(
+		"keeps streamed reasoning in session history through %s recovery",
+		async (stopReason) => {
+			const thinking = {
+				...fauxThinking("synthetic reasoning fixture ".repeat(12)),
+				thinkingSignature: "reasoning_content",
+			};
+			let streamingUpdates = 0;
+			let warningsDuringStream = 0;
+			let firstResponseEnded = false;
+			const harness = await createHarness({
+				extensionFactories: [
+					createKimiResourceLedger({ outputCapTokens: 1000, warningThresholdTokens: 25 }),
+					(pi) => {
+						pi.on("message_update", (_event, ctx) => {
+							if (firstResponseEnded) return;
+							streamingUpdates++;
+							warningsDuringStream += ctx.sessionManager
+								.getBranch()
+								.filter(
+									(entry) => entry.type === "custom_message" && entry.customType.startsWith("kimi-output-"),
+								).length;
+						});
+						pi.on("message_end", (event) => {
+							if (event.message.role === "assistant") firstResponseEnded = true;
+						});
+					},
+				],
+			});
+			harnesses.push(harness);
+			harness.setResponses([
+				fauxAssistantMessage(thinking, { stopReason }),
+				(context) => {
+					const prior = context.messages.find((message) => message.role === "assistant");
+					expect(prior?.content).toEqual([thinking]);
+					return fauxAssistantMessage("done");
+				},
+			]);
+			await harness.session.prompt("start");
+			await harness.session.agent.waitForIdle();
+			expect(streamingUpdates).toBeGreaterThan(0);
+			expect(warningsDuringStream).toBe(0);
+			expect(harness.session.messages.filter((message) => message.role === "assistant")[0].content).toEqual([
+				thinking,
+			]);
+			expect(getAssistantTexts(harness)).toEqual(["", "done"]);
+			expect(harness.getPendingResponseCount()).toBe(0);
+		},
+	);
+
+	it.each(["aborted", "error"] as const)("does not restart a response ending with %s", async (stopReason) => {
+		const harness = await createHarness({
+			settings: { retry: { enabled: false } },
+			extensionFactories: [createKimiResourceLedger({ outputCapTokens: 1000, warningThresholdTokens: 25 })],
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage(fauxThinking("synthetic reasoning fixture ".repeat(12)), { stopReason }),
+		]);
+		await harness.session.prompt("start");
+		await harness.session.agent.waitForIdle();
+		expect(harness.session.messages.filter((message) => message.role === "custom")).toHaveLength(0);
+		expect(harness.session.messages.filter((message) => message.role === "assistant")).toHaveLength(1);
 	});
 });

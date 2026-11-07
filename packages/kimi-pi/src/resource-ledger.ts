@@ -7,7 +7,8 @@ import {
 	type ExtensionFactory,
 	estimateTokens,
 } from "@earendil-works/pi-coding-agent";
-import { type Static, Type } from "typebox";
+import type { Static } from "@earendil-works/pi-schema";
+import { Type } from "typebox";
 
 const SYSTEM_PROMPT = readFileSync(new URL("../prompts/APPEND_SYSTEM.md", import.meta.url), "utf8").trim();
 const SYSTEM_MARKER = "## Kimi resource-accounting protocol";
@@ -266,6 +267,8 @@ export function createKimiResourceLedger(options: ResourceLedgerOptions = {}): E
 			state.lastOutputTokens = state.currentOutputTokens;
 			state.lastStopReason = event.message.stopReason;
 			persistBudget(ctx, "finished");
+			// Never turn a user cancellation or provider error into an automatic new request.
+			if (event.message.stopReason === "aborted" || event.message.stopReason === "error") return;
 			if (event.message.stopReason === "length") {
 				state.lengthRecoveries += 1;
 				persistBudget(ctx, "finished");
@@ -286,7 +289,7 @@ export function createKimiResourceLedger(options: ResourceLedgerOptions = {}): E
 						content:
 							`OUTPUT LIMIT RECOVERY ${state.lengthRecoveries}: the preceding response ` +
 							`ended with stopReason=length at ${state.currentOutputTokens}/${outputCapTokens}. ` +
-							`The same session and reasoning content are preserved. Your first action now ` +
+							`Continue in the same session using the available history. Your first action now ` +
 							`must be kimi_resources status or checkpoint, followed by bounded tool writes. ` +
 							`Do not resume free-form analysis before materializing recoverable task state.`,
 					},
@@ -296,7 +299,7 @@ export function createKimiResourceLedger(options: ResourceLedgerOptions = {}): E
 			}
 
 			const usedTool = event.message.content.some((part) => part.type === "toolCall");
-			if (!state.warningQueued || usedTool) return;
+			if (usedTool || (!state.warningQueued && state.currentOutputTokens < warningThresholdTokens)) return;
 			pi.sendMessage(
 				{
 					customType: "kimi-output-budget",

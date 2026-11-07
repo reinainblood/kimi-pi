@@ -14,7 +14,8 @@
 	"scripts": {
 		"clean": "echo 'nothing to clean'",
 		"build": "echo 'nothing to build'",
-		"check": "tsgo --noEmit"
+		"check": "tsc --noEmit",
+		"test": "vitest run test/resource-ledger.test.ts"
 	},
 	"keywords": [
 		"pi-package",
@@ -31,6 +32,7 @@
 	"peerDependencies": {
 		"@earendil-works/pi-ai": "*",
 		"@earendil-works/pi-coding-agent": "*",
+		"@earendil-works/pi-schema": "*",
 		"typebox": "*"
 	},
 	"engines": {
